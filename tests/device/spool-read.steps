@@ -1,0 +1,22 @@
+# Read of the spool scale's reference tag (rmrf-code:flipper skill): block 4
+# plus the spool state in block 8. Read-only, so it is safe on any tag; the
+# expects are the decoded values of tag A0-73-2C-36 from the scale's spec.
+# Times read "10-16 19:00 UTC" only while the Flipper's RTC year is 2026; in
+# any other year the rows show the date alone ("2026-10-16").
+# The saved printer is stashed, Q2 is used.
+
+home
+stash:/ext/apps_data/flipbox/settings.bin
+rm:/ext/apps_data/flipbox/settings.bin
+start:/ext/apps/NFC/flipbox.fap
+DOWN OK
+wait:2
+shot:read-top       # expect: bold labels "UID: A0 73 2C 36", "Mat: PLA Basic", "Color: Orange", "Mfr: QIDI"; scrollbar at the top; Retry, Edit & Write
+DOWN*4
+shot:read-weight    # expect: "Net: 1024 g", "Gross: 1234 g", "Tare: 210 g", "Weighed: 10-16 19:00 UTC"
+DOWN*3
+shot:read-end       # expect: one more row only (DOWN stops at the last row): "Gross: 1234 g", "Tare: 210 g", "Weighed: 10-16 19:00 UTC", "Dried: 10-16 03:00 UTC"; scrollbar at the bottom
+UP*5
+shot:read-back-top  # expect: same as read-top
+BACK
+shot:menu           # expect: main menu

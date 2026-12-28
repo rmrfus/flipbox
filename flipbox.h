@@ -7,19 +7,19 @@
 #include <gui/modules/submenu.h>
 #include <gui/modules/popup.h>
 #include <gui/modules/variable_item_list.h>
-#include <gui/modules/widget.h>
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
 
 #include "qidi_tag.h"
 #include "nfc_worker.h"
+#include "read_view.h"
 #include "scenes/scenes.h"
 
 typedef enum {
     FlipBoxViewSubmenu,
     FlipBoxViewPopup,
     FlipBoxViewVariableItemList,
-    FlipBoxViewWidget,
+    FlipBoxViewReadResult,
 } FlipBoxView;
 
 typedef enum {
@@ -40,7 +40,7 @@ typedef struct {
     Submenu*          submenu;
     Popup*            popup;
     VariableItemList* var_item_list;
-    Widget*           widget;
+    ReadView*         read_view;
 
     NfcWorker*        worker;
 
@@ -56,6 +56,7 @@ typedef struct {
     // last read result (for display in popup)
     QidiTagData last_read;
     NfcTagUid   last_uid;
+    SpoolState  last_spool;
     bool        last_read_valid;
 
     char text_buf[128];

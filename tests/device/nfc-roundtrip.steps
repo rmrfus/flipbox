@@ -1,6 +1,8 @@
 # FlipBox NFC round trip (rmrf-code:flipper skill).
 # WRITES THE TAG on the Flipper twice. Run it only after the user confirms that
-# a MIFARE Classic 1K tag they don't need is on the back of the Flipper.
+# a MIFARE Classic 1K tag they don't need is on the back of the Flipper. Block 4
+# only: a spool state in block 8 must read the same afterwards (run
+# spool-read.steps before and compare, or use the reference tag).
 # The saved printer is stashed and restored at the end.
 
 home
@@ -21,7 +23,9 @@ BACK
 shot:cfg-after-write # expect: cursor on Write Tag (the row that opened Write)
 BACK DOWN OK        # menu -> Read Tag
 wait:2
-shot:read-silk-red  # expect: bold labels "UID: <4 bytes>", "Mat: PLA Silk", "Color: Red", "Mfr: QIDI"; buttons Retry and Edit & Write
+shot:read-silk-red  # expect: bold labels "UID: <4 bytes>", "Mat: PLA Silk", "Color: Red", "Mfr: QIDI"; buttons Retry and Edit & Write; a scrollbar if the tag has a spool state
+DOWN*4
+shot:read-spool     # expect: the tag's spool state rows unchanged by the write ("Net: 1024 g" ... on the reference tag), or the same four rows if it has none
 
 # Code known to Q2 but not to Plus4: write PA12-CF (27 on Q2), read with Plus4
 BACK OK             # menu -> Write Tag; fresh entry, cursor on Printer

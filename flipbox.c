@@ -34,6 +34,7 @@ static void flipbox_worker_cb(NfcWorkerResult result, void* context) {
     case NfcWorkerEventReadSuccess:
         app->last_read       = result.tag_data;
         app->last_uid        = result.uid;
+        app->last_spool      = result.spool;
         app->last_read_valid = true;
         ev = FlipBoxCustomEventReadSuccess;
         break;
@@ -97,9 +98,9 @@ static FlipBoxApp* flipbox_app_alloc(void) {
         FlipBoxViewVariableItemList,
         variable_item_list_get_view(app->var_item_list));
 
-    app->widget = widget_alloc();
+    app->read_view = read_view_alloc();
     view_dispatcher_add_view(
-        app->view_dispatcher, FlipBoxViewWidget, widget_get_view(app->widget));
+        app->view_dispatcher, FlipBoxViewReadResult, read_view_get_view(app->read_view));
 
     // NFC worker
     app->worker = nfc_worker_alloc();
@@ -125,8 +126,8 @@ static void flipbox_app_free(FlipBoxApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, FlipBoxViewVariableItemList);
     variable_item_list_free(app->var_item_list);
 
-    view_dispatcher_remove_view(app->view_dispatcher, FlipBoxViewWidget);
-    widget_free(app->widget);
+    view_dispatcher_remove_view(app->view_dispatcher, FlipBoxViewReadResult);
+    read_view_free(app->read_view);
 
     scene_manager_free(app->scene_manager);
     view_dispatcher_free(app->view_dispatcher);

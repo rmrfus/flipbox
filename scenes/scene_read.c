@@ -1,4 +1,6 @@
 #include "../flipbox.h"
+#include <datetime/datetime.h>
+#include <furi_hal_rtc.h>
 #include <stdio.h>
 
 // Unknown codes are shown as "#<code>" so foreign tags still say something
@@ -18,14 +20,52 @@ static void uid_to_str(const NfcTagUid* uid, char* buf, size_t size) {
     }
 }
 
-static void read_btn_cb(GuiButtonType type, InputType input_type, void* context) {
-    if(input_type != InputTypeShort) return;
-    FlipBoxApp* app = context;
-    if(type == GuiButtonTypeRight) {
-        view_dispatcher_send_custom_event(app->view_dispatcher, FlipBoxCustomEventReadEditTag);
-    } else if(type == GuiButtonTypeLeft) {
-        view_dispatcher_send_custom_event(app->view_dispatcher, FlipBoxCustomEventReadRetry);
+// Unix time in UTC: the Flipper keeps no time zone, its clock is just the
+// local time it was last synced to. "10-16 19:00 UTC" for this year (by that
+// clock), the date alone for any other year
+static void time_to_str(uint32_t timestamp, char* buf, size_t size) {
+    DateTime t, now;
+    datetime_timestamp_to_datetime(timestamp, &t);
+    furi_hal_rtc_get_datetime(&now);
+    if(t.year == now.year) {
+        snprintf(buf, size, "%02u-%02u %02u:%02u UTC", t.month, t.day, t.hour, t.minute);
+    } else {
+        snprintf(buf, size, "%04u-%02u-%02u", t.year, t.month, t.day);
     }
+}
+
+// Each field only when known; net only when both weights are
+static void add_spool_rows(ReadView* rv, const SpoolState* s) {
+    char buf[READ_VIEW_VALUE_LEN];
+    bool gross = s->gross_g != SPOOL_STATE_NO_WEIGHT;
+    bool tare  = s->tare_g != SPOOL_STATE_NO_WEIGHT;
+    if(gross && tare) {
+        snprintf(buf, sizeof(buf), "%d g", (int)s->gross_g - (int)s->tare_g);
+        read_view_add_row(rv, "Net:", buf);
+    }
+    if(gross) {
+        snprintf(buf, sizeof(buf), "%u g", s->gross_g);
+        read_view_add_row(rv, "Gross:", buf);
+    }
+    if(tare) {
+        snprintf(buf, sizeof(buf), "%u g", s->tare_g);
+        read_view_add_row(rv, "Tare:", buf);
+    }
+    if(s->weighed_at) {
+        time_to_str(s->weighed_at, buf, sizeof(buf));
+        read_view_add_row(rv, "Weighed:", buf);
+    }
+    if(s->dried_at) {
+        time_to_str(s->dried_at, buf, sizeof(buf));
+        read_view_add_row(rv, "Dried:", buf);
+    }
+}
+
+static void read_view_cb(ReadViewAction action, void* context) {
+    FlipBoxApp* app = context;
+    view_dispatcher_send_custom_event(
+        app->view_dispatcher,
+        action == ReadViewActionEdit ? FlipBoxCustomEventReadEditTag : FlipBoxCustomEventReadRetry);
 }
 
 void flipbox_scene_read_on_enter(void* context) {
@@ -50,31 +90,26 @@ bool flipbox_scene_read_on_event(void* context, SceneManagerEvent event) {
             const char* col_name = qidi_color_name(d->color_code);
             char mat[8], col[8], mfr[8], uid[3 * ISO14443_3A_MAX_UID_SIZE];
             uid_to_str(&app->last_uid, uid, sizeof(uid));
+
+            // Editing would silently replace a code the selected printer's
+            // table doesn't know, so only offer it when both are known.
             // Short labels keep the longest names ("Support For PET/PA") on one line
-            snprintf(
-                app->text_buf, sizeof(app->text_buf),
-                "\e#UID:\e# %s\n\e#Mat:\e# %s\n\e#Color:\e# %s\n\e#Mfr:\e# %s",
-                uid,
-                name_or_code(mat_name, d->material_code, mat, sizeof(mat)),
-                name_or_code(col_name, d->color_code, col, sizeof(col)),
+            ReadView* rv = app->read_view;
+            read_view_reset(rv, mat_name && col_name);
+            read_view_set_callback(rv, read_view_cb, app);
+            read_view_add_row(rv, "UID:", uid);
+            read_view_add_row(
+                rv, "Mat:", name_or_code(mat_name, d->material_code, mat, sizeof(mat)));
+            read_view_add_row(
+                rv, "Color:", name_or_code(col_name, d->color_code, col, sizeof(col)));
+            read_view_add_row(
+                rv,
+                "Mfr:",
                 name_or_code(
                     qidi_mfr_name(d->manufacturer_code), d->manufacturer_code, mfr, sizeof(mfr)));
+            if(app->last_spool.valid) add_spool_rows(rv, &app->last_spool);
 
-            widget_reset(app->widget);
-            // Text box, not multiline string: only it takes the \e# bold markup.
-            // The height stops above the button row
-            widget_add_text_box_element(
-                app->widget, 0, 0, 128, 52, AlignCenter, AlignCenter, app->text_buf, true);
-            widget_add_button_element(
-                app->widget, GuiButtonTypeLeft, "Retry", read_btn_cb, app);
-            // Editing would silently replace a code the selected printer's
-            // table doesn't know, so only offer it when both are known
-            if(mat_name && col_name) {
-                widget_add_button_element(
-                    app->widget, GuiButtonTypeRight, "Edit & Write", read_btn_cb, app);
-            }
-
-            view_dispatcher_switch_to_view(app->view_dispatcher, FlipBoxViewWidget);
+            view_dispatcher_switch_to_view(app->view_dispatcher, FlipBoxViewReadResult);
             notification_message(app->notification, &sequence_success);
             consumed = true;
         } else if(event.event == FlipBoxCustomEventReadRetry) {
@@ -118,5 +153,4 @@ void flipbox_scene_read_on_exit(void* context) {
     FlipBoxApp* app = context;
     nfc_worker_cancel(app->worker);
     popup_reset(app->popup);
-    widget_reset(app->widget);
 }

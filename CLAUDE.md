@@ -40,6 +40,8 @@ direnv exec /home/kuno/d/flipbox ufbt update --channel=rc   # or release / dev
 flipbox.c / flipbox.h         — entry point, app struct, ViewDispatcher, SceneManager
 qidi_tag.c / qidi_tag.h       — material/color tables, encode/decode helpers
 nfc_worker.c / nfc_worker.h   — NFC read/write worker
+spool_state.c / spool_state.h — spool state (block 8) parser
+read_view.c / read_view.h     — read result view: bold-label rows, UP/DOWN scroll, buttons
 scenes/
   scenes.h / scenes.c         — scene ID enum, three on_enter/on_event/on_exit arrays
   scene_menu.c                — main menu: Read Tag / Write Tag
@@ -55,10 +57,17 @@ scenes/
 
 - Chip: FM11RF08S (MIFARE Classic 1K compatible), 13.56 MHz, ISO 14443-A
 - Data location: **Sector 1, Block 0** = absolute block **4**
+- MIFARE Classic writes whole 16-byte blocks; keys and access bits are per sector (in its last
+  block, the trailer). flipbox writes block 4 only and never block 8 or a trailer.
 - Payload: 3 bytes, hex-encoded
   - `byte[0]` — Material Code (1–50)
   - `byte[1]` — Color Code (1–24)
   - `byte[2]` — Manufacturer Code (`[vendor_list]` in the cfg: 0 = Generic, 1 = QIDI)
+  - `byte[3..15]` — reserved: zero on a fresh tag; writers keep them (read, modify, write)
+- Write rule shared with the spool scale's tag writer (its tag format spec, block 4): read
+  block 4 first, replace bytes 0–2, write the block back in one block write;
+  if the read fails, write nothing. The scale tries only the FF key and writes only codes the
+  Q2 table knows; flipbox tries both keys and writes from the selected printer's table.
 - Auth keys tried in order:
   1. `D3:F7:D3:F7:D3:F7` — primary (from community implementations, not in official wiki)
   2. `FF:FF:FF:FF:FF:FF` — factory default
@@ -77,6 +86,19 @@ scenes/
   button in Studio's UI; no different tag format was found.
 - Firmware source: https://github.com/qidi-community/Plus4-Wiki/blob/main/content/qidibox-on-orcaslicer/original_source/box_rfid.py
 
+## Spool state (block 8)
+
+A spool scale (a separate, private project; this public repo does not name it) keeps the last
+known spool state in **block 8** (sector 2): magic `0x42`, version, gross and tare weight in
+grams, weighing and drying time (Unix, UTC), CRC-16/CCITT-FALSE. The scale's tag format spec
+is the source of truth, with a reference tag (A0-73-2C-36) and its decoded values; follow its
+version byte. flipbox reads version 1 only; a block failing the magic, the version or the CRC
+means "no state", not an error.
+flipbox does not write block 8. Read shows Net (only when both weights are known), Gross, Tare,
+Weighed, Dried after Mfr, each only when known. Times are UTC, "10-16 19:00 UTC" for the
+Flipper clock's year and the date alone for any other year: the Flipper has no time zone, its RTC
+holds the local time it was synced to.
+
 ## NFC worker
 
 `nfc_worker.c` uses `FuriThread` + synchronous `mf_classic_poller_sync_*` API.
@@ -85,9 +107,13 @@ Scene calls `nfc_worker_read()` / `nfc_worker_write()` → posts a request → t
 calls `mf_classic_poller_sync_read_block` / `mf_classic_poller_sync_write_block` → fires user
 callback → `view_dispatcher_send_custom_event`. A read first runs `iso14443_3a_poller_sync_read`
 for the UID (`NfcWorkerResult.uid` → `app->last_uid`); without a tag it fails there, before any
-login attempt.
+login attempt. It then reads block 4 and block 8 (`NfcWorkerResult.spool` → `app->last_spool`);
+block 8 failing to read only leaves the spool state invalid. A write reads block 4 first and
+writes it back with the key that read it, bytes 0–2 replaced.
 
 Auth keys tried in order: primary D3:F7:D3:F7:D3:F7, then factory default FF:FF:FF:FF:FF:FF.
+Each sync call allocates a new poller and activates the tag again (`mf_classic_poller_sync.c`), so a
+failed login doesn't need an explicit re-select before the next key.
 
 **Why not event-based poller:** `mf_classic_poller_write_block` fails when called from
 `MfClassicPollerEventTypeRequestMode` callback context. Read works but write silently fails.
@@ -101,7 +127,8 @@ never fires the callback, and the worker never writes `stop` (no lost shutdown).
 
 **Cancellation:** Read and Write scenes call `nfc_worker_cancel()` in `on_exit`. A sync call that
 is already on the air can't be aborted (it returns fast: without a tag the first activation
-attempt errors out), but its result is dropped and the fallback-key attempt is skipped.
+attempt errors out), but its result is dropped, the fallback-key attempt is skipped, and a write
+cancelled while its block 4 read was on the air doesn't write.
 `nfc_worker_stop()` sets `stop` and joins; the thread exits after the current sync call.
 
 **Retry:** on fail the NFC scene posts the request again by calling `nfc_worker_read/write()`
@@ -138,11 +165,14 @@ resets to the printer's first material.
   from writing.
 - Write flow: Menu → WriteCfg → MaterialGroup → MaterialSelect → (back to WriteCfg via
   `scene_manager_search_and_switch_to_previous_scene`) → ColorSelect → Write
-- Read result shows UID / Mat / Color / Mfr with bold labels, in a text box that stops above the
-  button row. Labels are short so the longest names ("Support For PET/PA", "Yellow-Green", a
-  7-byte UID) fit one line each (checked on device). It offers "Edit & Write" only when material
-  and color are both in the selected printer's table; editing would otherwise silently replace
-  the unknown code.
+- Read result (`read_view.c`) shows rows UID / Mat / Color / Mfr, then the spool state rows if
+  the tag has one, with bold labels; four rows fit above the buttons and UP/DOWN scroll the rest
+  (scrollbar on the right). The geometry copies the text box it replaced: baselines 10 + 12·n,
+  label and value centered as one line, widths summed from glyph advances. Labels are short so
+  the longest names ("Support For PET/PA", "Yellow-Green", a 7-byte UID, "Weighed: 10-16 19:00
+  UTC" next to the scrollbar) fit one line each (checked on device). It offers "Edit & Write"
+  only when material and color are both in the selected printer's table; editing would
+  otherwise silently replace the unknown code.
 - `scene_manager_search_and_switch_to_previous_scene(sm, FlipBoxSceneWriteCfg)` skips the
   group scene when returning from material select — user lands directly on WriteCfg.
 
@@ -155,8 +185,11 @@ takes screenshots and presses keys over USB RPC. Scenarios live in `tests/device
   persistence of the printer, read popup. No tag needed and never enters Write, so a tag left on
   the Flipper is safe. Run after every deploy.
 - `nfc-roundtrip.steps` — **writes the tag twice** (PLA Silk / Red, then PA12-CF read back with
-  Plus4 to check `#27` and the missing Edit & Write). Ask the user first; needs a spare
-  MIFARE Classic 1K tag on the Flipper.
+  Plus4 to check `#27` and the missing Edit & Write), and checks that a spool state in block 8
+  survives the writes. Ask the user first; needs a spare MIFARE Classic 1K tag on the Flipper.
+- `spool-read.steps` — reads the spool scale's reference tag and scrolls through its spool
+  state rows; expects that tag's decoded values from the scale's spec. Read-only. The date
+  expects hold only while the Flipper's RTC year is 2026.
 - `screenshots.steps` — regenerates the six README screenshots (`NN-name.png`, copy into
   `screenshots/`). Writes PLA Silk / Red to the tag, so the same rule applies.
 
@@ -178,9 +211,12 @@ device's API major; build with the matching SDK (see the CI matrix for the zip U
   - OFW 1.4.3 / 1.5.1-rc (source only, not checked on device): plain `canvas_draw_str_aligned`,
     no clipping or scrolling, so a long value can spill past its column.
 - Flipper display font is ASCII-only — no Unicode
-- Inline `\e#bold\e#` / `\e*mono\e*` markup works only in `widget_add_text_box_element`
-  (and text scroll), not in `widget_add_string_multiline_element`. A text box drops lines that
-  don't fit its height without any `...`, and wraps long lines, mid-word with the bold font.
+- Inline `\e#bold\e#` / `\e*mono\e*` markup works only in `widget_add_text_box_element`, not in
+  `widget_add_string_multiline_element`; text scroll takes `\e#` / `\e*` only at a line start,
+  for the whole line. A text box drops lines that don't fit its height without any `...`, and
+  wraps long lines, mid-word with the bold font. It can't scroll, hence the custom read view.
+- `canvas_string_width` leaves out the last glyph's spacing; "Label:" measured with it runs into
+  the value. Sum `canvas_glyph_width` to match the text box.
 - In write_cfg: `...` suffix = opens submenu, `>` = executes action (space before `...`: `"%s ..."`)
 - CI pins one SDK per API major (`matrix.include` in `.github/workflows/build.yml`, fetched with
   `ufbt update --hw-target=f7 --url=...`; URL mode requires `--hw-target`). Bump `sdk` there when

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qidi_tag.h"
+#include "spool_state.h"
 #include <lib/nfc/nfc.h>
 #include <lib/nfc/protocols/iso14443_3a/iso14443_3a.h>
 
@@ -20,6 +21,7 @@ typedef struct {
     NfcWorkerEvent event;
     QidiTagData    tag_data; // valid on ReadSuccess
     NfcTagUid      uid;      // valid on ReadSuccess
+    SpoolState     spool;    // on ReadSuccess; spool.valid false if the tag has none
 } NfcWorkerResult;
 
 typedef void (*NfcWorkerCallback)(NfcWorkerResult result, void* context);
@@ -37,5 +39,6 @@ void nfc_worker_stop(NfcWorker* worker);
 void nfc_worker_read(NfcWorker* worker);
 void nfc_worker_write(NfcWorker* worker, const QidiTagData* tag_data);
 // Drop the pending request; an operation already on the air finishes, but its
-// result is discarded and a write skips its fallback-key attempt
+// result is discarded, the fallback-key attempt is skipped, and a write whose
+// block was still being read doesn't write
 void nfc_worker_cancel(NfcWorker* worker);

@@ -46,6 +46,25 @@ static bool worker_is_current(NfcWorker* w, uint32_t generation) {
     return current;
 }
 
+// Primary key first, then the factory default; *key is left at the one that
+// logged in. Every sync call allocates a new poller and activates the tag
+// again, so a failed login doesn't spoil the next attempt
+static MfClassicError read_block(
+    NfcWorker*      w,
+    uint32_t        generation,
+    uint8_t         block_num,
+    MfClassicBlock* block,
+    MfClassicKey*   key) {
+    memcpy(key->data, QIDI_KEY_PRIMARY, 6);
+    MfClassicError err =
+        mf_classic_poller_sync_read_block(w->nfc, block_num, key, MfClassicKeyTypeA, block);
+    if(err != MfClassicErrorNone && worker_is_current(w, generation)) {
+        memcpy(key->data, QIDI_KEY_DEFAULT, 6);
+        err = mf_classic_poller_sync_read_block(w->nfc, block_num, key, MfClassicKeyTypeA, block);
+    }
+    return err;
+}
+
 static bool do_read(NfcWorker* w, uint32_t generation, NfcWorkerResult* out) {
     // Activation alone gives the UID, and without a tag it fails before any
     // login attempt
@@ -59,45 +78,49 @@ static bool do_read(NfcWorker* w, uint32_t generation, NfcWorkerResult* out) {
     memcpy(out->uid.data, iso.uid, iso.uid_len);
 
     MfClassicBlock block = {0};
-    MfClassicKey key = {0};
-    MfClassicError err;
+    MfClassicKey   key   = {0};
+    MfClassicError err   = read_block(w, generation, QIDI_ABSOLUTE_BLOCK, &block, &key);
+    if(err != MfClassicErrorNone) {
+        FURI_LOG_E(TAG, "Read failed: err=%d", err);
+        return false;
+    }
+    out->tag_data.material_code     = block.data[0];
+    out->tag_data.color_code        = block.data[1];
+    out->tag_data.manufacturer_code = block.data[2];
 
-    memcpy(key.data, QIDI_KEY_PRIMARY, 6);
-    err = mf_classic_poller_sync_read_block(w->nfc, QIDI_ABSOLUTE_BLOCK, &key, MfClassicKeyTypeA, &block);
-    if(err != MfClassicErrorNone && worker_is_current(w, generation)) {
-        memcpy(key.data, QIDI_KEY_DEFAULT, 6);
-        err = mf_classic_poller_sync_read_block(w->nfc, QIDI_ABSOLUTE_BLOCK, &key, MfClassicKeyTypeA, &block);
+    // The spool state is optional: a tag without one, or with sector 2 locked
+    // by other keys, still reads; spool.valid stays false
+    if(worker_is_current(w, generation) &&
+       read_block(w, generation, SPOOL_STATE_BLOCK, &block, &key) == MfClassicErrorNone) {
+        spool_state_parse(block.data, &out->spool);
     }
 
-    if(err == MfClassicErrorNone) {
-        out->tag_data.material_code     = block.data[0];
-        out->tag_data.color_code        = block.data[1];
-        out->tag_data.manufacturer_code = block.data[2];
-        FURI_LOG_I(TAG, "Read OK: mat=0x%02X col=0x%02X mfr=0x%02X",
-            block.data[0], block.data[1], block.data[2]);
-        return true;
-    }
-
-    FURI_LOG_E(TAG, "Read failed: err=%d", err);
-    return false;
+    FURI_LOG_I(TAG, "Read OK: mat=0x%02X col=0x%02X mfr=0x%02X spool=%d",
+        out->tag_data.material_code, out->tag_data.color_code,
+        out->tag_data.manufacturer_code, out->spool.valid);
+    return true;
 }
 
 static bool do_write(NfcWorker* w, uint32_t generation, const QidiTagData* data) {
+    // A block write replaces all 16 bytes, and bytes 3-15 are reserved: writers
+    // keep them (read, modify, write).
+    // Other blocks (the spool state in block 8, the sector trailers) are never
+    // written
     MfClassicBlock block = {0};
+    MfClassicKey   key   = {0};
+    MfClassicError err   = read_block(w, generation, QIDI_ABSOLUTE_BLOCK, &block, &key);
+    // Don't write for a request the user already left
+    if(err != MfClassicErrorNone || !worker_is_current(w, generation)) {
+        FURI_LOG_E(TAG, "Write failed, block not read: err=%d", err);
+        return false;
+    }
+
     block.data[0] = data->material_code;
     block.data[1] = data->color_code;
     block.data[2] = data->manufacturer_code;
-
-    MfClassicKey key = {0};
-    MfClassicError err;
-
-    memcpy(key.data, QIDI_KEY_PRIMARY, 6);
-    err = mf_classic_poller_sync_write_block(w->nfc, QIDI_ABSOLUTE_BLOCK, &key, MfClassicKeyTypeA, &block);
-    // Don't start a second write attempt for a request the user already left
-    if(err != MfClassicErrorNone && worker_is_current(w, generation)) {
-        memcpy(key.data, QIDI_KEY_DEFAULT, 6);
-        err = mf_classic_poller_sync_write_block(w->nfc, QIDI_ABSOLUTE_BLOCK, &key, MfClassicKeyTypeA, &block);
-    }
+    // The key that just read the block logs in for the write as well
+    err = mf_classic_poller_sync_write_block(
+        w->nfc, QIDI_ABSOLUTE_BLOCK, &key, MfClassicKeyTypeA, &block);
 
     if(err == MfClassicErrorNone) {
         FURI_LOG_I(TAG, "Write OK: mat=0x%02X col=0x%02X mfr=0x%02X",
